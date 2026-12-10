@@ -10,7 +10,15 @@ use {
     },
     lru::LruCache,
     quinn::Endpoint,
-    std::{net::SocketAddr, num::NonZeroUsize, sync::Arc, time::Duration},
+    std::{
+        net::SocketAddr,
+        num::NonZeroUsize,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
+        time::Duration,
+    },
     thiserror::Error,
     tokio::{
         sync::mpsc::{self, error::TrySendError},
@@ -28,6 +36,8 @@ pub struct WorkerInfo {
     sender: mpsc::Sender<WireTransaction>,
     handle: JoinHandle<()>,
     cancel: DropGuard,
+    /// RTT of the worker's connection in microseconds, 0 if unknown.
+    rtt_us: Arc<AtomicU64>,
 }
 
 impl WorkerInfo {
@@ -40,6 +50,7 @@ impl WorkerInfo {
             sender,
             handle,
             cancel: cancel.drop_guard(),
+            rtt_us: Arc::default(),
         }
     }
 
@@ -78,6 +89,14 @@ impl WorkerInfo {
     fn is_active(&self) -> bool {
         !(self.cancel.token().is_cancelled() || self.sender.is_closed())
     }
+
+    /// Returns the RTT of the worker's connection, if it is connected.
+    fn rtt(&self) -> Option<Duration> {
+        match self.rtt_us.load(Ordering::Relaxed) {
+            0 => None,
+            rtt_us => Some(Duration::from_micros(rtt_us)),
+        }
+    }
 }
 
 /// Spawns a worker to handle communication with a given peer.
@@ -95,6 +114,7 @@ pub fn spawn_worker(
     let endpoint = endpoint.clone();
     let peer = *peer;
     let cancel = cancel.child_token();
+    let rtt_us = Arc::<AtomicU64>::default();
 
     let mut worker = ConnectionWorker::new(
         endpoint,
@@ -102,6 +122,7 @@ pub fn spawn_worker(
         transaction_receiver,
         max_reconnect_attempts,
         stats,
+        rtt_us.clone(),
         handshake_timeout,
         cancel.clone(),
     );
@@ -109,7 +130,10 @@ pub fn spawn_worker(
         worker.run().await;
     });
 
-    WorkerInfo::new(transaction_sender, handle, cancel)
+    WorkerInfo {
+        rtt_us,
+        ..WorkerInfo::new(transaction_sender, handle, cancel)
+    }
 }
 
 /// [`WorkersCache`] manages and caches workers. It uses an LRU cache to store and
@@ -309,6 +333,11 @@ impl WorkersCache {
             .unwrap_or(Err(WorkersCacheError::ShutdownError))
     }
 
+    /// Returns the RTT of the connection to `peer`, if its worker is connected.
+    pub fn rtt(&self, peer: &SocketAddr) -> Option<Duration> {
+        self.workers.peek(peer)?.rtt()
+    }
+
     /// Flushes the cache and asynchronously shuts down all workers. This method
     /// doesn't wait for the completion of all the shutdown tasks.
     pub(crate) fn flush(&mut self) {
@@ -381,6 +410,13 @@ mod tests {
         },
         quinn::Endpoint,
         solana_net_utils::sockets::{bind_to_localhost_unique, unique_port_range_for_tests},
+        solana_streamer::{
+            nonblocking::{
+                swqos::SwQosConfig,
+                testing_utilities::{SpawnTestServerResult, setup_quic_server},
+            },
+            quic::QuicStreamerConfig,
+        },
         solana_tls_utils::QuicClientCertificate,
         std::{
             net::{Ipv4Addr, SocketAddr},
@@ -528,6 +564,49 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn test_worker_publishes_rtt() {
+        let SpawnTestServerResult {
+            join_handle: server_handle,
+            receiver: _receiver,
+            server_address,
+            cancel: server_cancel,
+            ..
+        } = setup_quic_server(
+            None,
+            QuicStreamerConfig::default_for_tests(),
+            SwQosConfig::default(),
+        );
+        let endpoint = create_test_endpoint();
+        let cancel = CancellationToken::new();
+        let mut cache = WorkersCache::new(NonZeroUsize::new(1).unwrap(), cancel.clone());
+        let worker_channel_size = 1;
+        let max_reconnect_attempts = 0;
+        let evicted = cache.ensure_worker(
+            server_address,
+            &endpoint,
+            worker_channel_size,
+            max_reconnect_attempts,
+            DEFAULT_MAX_CONNECTION_HANDSHAKE_TIMEOUT,
+            Arc::new(SendTransactionStats::default()),
+        );
+        assert!(evicted.is_none());
+
+        let start = Instant::now();
+        while cache.rtt(&server_address).is_none() {
+            assert!(
+                start.elapsed() < TEST_MAX_TIME,
+                "RTT was not published in {TEST_MAX_TIME:?}"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        cancel.cancel();
+        cache.shutdown().await;
+        server_cancel.cancel();
+        server_handle.await.unwrap();
     }
 
     // Verifies that `WorkersCache::shutdown()` waits for workers that were

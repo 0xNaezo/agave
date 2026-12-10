@@ -22,7 +22,7 @@ use {
         connection_workers_scheduler::{
             BindTarget, ConnectionWorkersSchedulerConfig, Fanout, StakeIdentity,
         },
-        leader_updater::create_pinned_leader_updater,
+        leader_updater::{LeaderUpdater, create_pinned_leader_updater},
         send_transaction_stats::SendTransactionStatsNonAtomic,
     },
     std::{
@@ -1010,4 +1010,82 @@ async fn test_client_builder() {
     // Stop server
     cancel.cancel();
     server_handle.await.unwrap();
+}
+
+/// Returns fixed leaders whose current window has already ended.
+struct EndedWindowLeaderUpdater {
+    leaders: Vec<SocketAddr>,
+}
+
+impl LeaderUpdater for EndedWindowLeaderUpdater {
+    fn next_leaders(&mut self, _lookahead_leaders: usize, leaders: &mut Vec<SocketAddr>) {
+        leaders.extend_from_slice(&self.leaders);
+    }
+
+    fn leader_window_end(&self) -> Option<std::time::Instant> {
+        Some(std::time::Instant::now())
+    }
+}
+
+#[tokio::test]
+async fn test_skip_current_leader_after_window_end() {
+    check_skip_current_leader(2).await;
+}
+
+// On a window boundary the updater may return an extra leader beyond `connect`; skipping the
+// current leader must still open a worker for it.
+#[tokio::test]
+async fn test_skip_current_leader_when_send_equals_connect() {
+    check_skip_current_leader(1).await;
+}
+
+async fn check_skip_current_leader(connect: usize) {
+    let current = setup_quic_server(
+        None,
+        QuicStreamerConfig::default_for_tests(),
+        SwQosConfig::default(),
+    );
+    let next = setup_quic_server(
+        None,
+        QuicStreamerConfig::default_for_tests(),
+        SwQosConfig::default(),
+    );
+
+    let expected_num_transactions = 10;
+    let SpawnTransactionGenerator {
+        transaction_receiver,
+        transaction_sender_shutdown,
+        ..
+    } = spawn_transaction_sender(1, expected_num_transactions, Duration::from_millis(10));
+
+    let config = ConnectionWorkersSchedulerConfig {
+        num_connections: NonZeroUsize::new(2).unwrap(),
+        leaders_fanout: Fanout { send: 1, connect },
+        ..test_config(None)
+    };
+    let leader_updater = EndedWindowLeaderUpdater {
+        leaders: vec![current.server_address, next.server_address],
+    };
+    let (_update_identity_sender, update_identity_receiver) = watch::channel(None);
+    let scheduler = ConnectionWorkersScheduler::new(
+        Box::new(leader_updater),
+        transaction_receiver,
+        update_identity_receiver,
+        CancellationToken::new(),
+    );
+    let scheduler_handle = tokio::spawn(scheduler.run(config));
+
+    let received_by_next =
+        count_received_packets_for(next.receiver.clone(), 1, TEST_MAX_TIME).await;
+    assert_eq!(received_by_next, expected_num_transactions);
+    assert!(current.receiver.is_empty());
+
+    transaction_sender_shutdown.await;
+    let stats = join_scheduler(scheduler_handle).await;
+    assert_eq!(stats.successfully_sent, expected_num_transactions as u64);
+
+    for server in [current, next] {
+        server.cancel.cancel();
+        server.join_handle.await.unwrap();
+    }
 }

@@ -4,7 +4,7 @@
 //! updates, hiding the details of how leaders are retrieved and which
 //! structures are used.
 use {
-    std::{fmt, net::SocketAddr},
+    std::{fmt, net::SocketAddr, time::Instant},
     thiserror::Error,
 };
 
@@ -23,6 +23,16 @@ pub trait LeaderUpdater: Send {
     /// only one estimated leader, there is a risk of losing all the transactions,
     /// depending on the forwarding policy.
     fn next_leaders(&mut self, lookahead_leaders: usize, leaders: &mut Vec<SocketAddr>);
+
+    /// Returns the estimated time when the current leader window ends.
+    ///
+    /// Returns `None` if the implementation does not track leader windows or has no estimate yet.
+    ///
+    /// The scheduler treats the first address from [`Self::next_leaders`] as the current leader
+    /// and skips it if a transaction would arrive after this time.
+    fn leader_window_end(&self) -> Option<Instant> {
+        None
+    }
 }
 
 /// Error type for [`LeaderUpdater`].

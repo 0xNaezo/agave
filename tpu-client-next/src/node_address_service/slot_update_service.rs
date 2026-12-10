@@ -7,7 +7,7 @@ use {
     },
     futures::StreamExt,
     solana_clock::Slot,
-    std::pin::pin,
+    std::{pin::pin, time::Instant},
     thiserror::Error,
     tokio::{sync::watch, task::JoinHandle},
     tokio_util::sync::CancellationToken,
@@ -27,8 +27,10 @@ impl SlotUpdateService {
         slot_update_stream: impl StreamExt<Item = SlotEvent> + Send + 'static,
         cancel: CancellationToken,
     ) -> Result<(SlotReceiver, Self), Error> {
-        let mut recent_slots = RecentLeaderSlots::new();
+        let mut recent_slots = RecentLeaderSlots::new(initial_current_slot, Instant::now());
         let (slot_sender, slot_receiver) = watch::channel(initial_current_slot);
+        let (window_end_sender, window_end_receiver) = watch::channel(None::<Instant>);
+
         let cancel_clone = cancel.clone();
 
         let main_loop = async move {
@@ -37,8 +39,11 @@ impl SlotUpdateService {
             loop {
                 tokio::select! {
                     Some(slot_event) = slot_update_stream.next() => {
-                        recent_slots.record(slot_event);
+                        recent_slots.record(slot_event, Instant::now());
                         let estimated_slots = recent_slots.estimate_current_slot();
+                        let window_end = recent_slots.leader_window_end();
+                        window_end_sender.send_if_modified(|end| std::mem::replace(end, window_end) != window_end);
+
                         // Send update only if the estimated slot has advanced.
                         if estimated_slots > cached_estimated_slot && slot_sender.send(estimated_slots).is_err() {
                             info!("Stop SlotUpdateService: all slot receivers have been dropped.");
@@ -59,7 +64,7 @@ impl SlotUpdateService {
         let handle = tokio::spawn(main_loop);
 
         Ok((
-            SlotReceiver::new(slot_receiver),
+            SlotReceiver::with_leader_window_end(slot_receiver, window_end_receiver),
             Self {
                 handle: Some(handle),
                 cancel: cancel_clone,
@@ -84,4 +89,21 @@ pub enum Error {
 
     #[error("Failed to initialize WebsocketSlotUpdateService.")]
     InitializationFailed,
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, futures::stream};
+
+    #[tokio::test]
+    async fn test_publishes_leader_window_end() {
+        let events = stream::iter([SlotEvent::Start(100), SlotEvent::Start(101)]);
+        let (mut receiver, mut service) =
+            SlotUpdateService::run(99, events, CancellationToken::new()).unwrap();
+        while receiver.slot() < 101 {
+            receiver.changed().await.unwrap();
+        }
+        assert!(receiver.leader_window_end().is_some());
+        service.shutdown().await.unwrap();
+    }
 }

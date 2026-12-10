@@ -20,11 +20,17 @@ use {
         net::{SocketAddr, UdpSocket},
         num::NonZeroUsize,
         sync::Arc,
+        time::{Duration, Instant},
     },
     thiserror::Error,
     tokio::sync::{mpsc, watch},
     tokio_util::sync::CancellationToken,
 };
+
+/// Time reserved for a transaction to reach the current leader before its window ends, on top of
+/// half of the connection RTT. It covers the slot update latency and the error of the window end
+/// estimate.
+const SEND_MARGIN: Duration = Duration::from_millis(100);
 
 /// The [`ConnectionWorkersScheduler`] sends transactions from the provided
 /// receiver channel to upcoming leaders. It obtains information about future
@@ -285,7 +291,23 @@ impl ConnectionWorkersScheduler {
 
             next_leaders.clear();
             leader_updater.next_leaders(leaders_fanout.connect, &mut next_leaders);
-            select_unique_leaders(&next_leaders, leaders_fanout.connect, &mut connect_leaders);
+
+            // Send to the following leaders instead if the transaction would reach the current
+            // leader after its window ends.
+            let skip_current_leader = next_leaders.len() > 1
+                && leader_updater
+                    .leader_window_end()
+                    .is_some_and(|window_end| {
+                        arrives_after(window_end, workers.rtt(&next_leaders[0]), Instant::now())
+                    });
+            let candidates = if skip_current_leader {
+                &next_leaders[1..]
+            } else {
+                &next_leaders[..]
+            };
+            // Connect from `candidates` so skipping the current leader still opens a worker for
+            // every send target.
+            select_unique_leaders(candidates, leaders_fanout.connect, &mut connect_leaders);
 
             // add future leaders to the cache to hide the latency of opening the connection.
             for peer in &connect_leaders {
@@ -301,7 +323,7 @@ impl ConnectionWorkersScheduler {
                 }
             }
 
-            select_unique_leaders(&next_leaders, leaders_fanout.send, &mut send_leaders);
+            select_unique_leaders(candidates, leaders_fanout.send, &mut send_leaders);
 
             tokio::select! {
                 result = broadcaster.send_to_workers(&mut workers, &send_leaders, transaction) => {
@@ -413,4 +435,32 @@ fn select_unique_leaders(
 ) {
     selected_leaders.clear();
     selected_leaders.extend(leaders.iter().take(max_leaders).copied().unique());
+}
+
+/// Returns whether a transaction sent `now` is expected to reach the leader after `window_end`.
+fn arrives_after(window_end: Instant, rtt: Option<Duration>, now: Instant) -> bool {
+    let delivery = rtt
+        .unwrap_or_default()
+        .div_f64(2.0)
+        .saturating_add(SEND_MARGIN);
+    window_end.saturating_duration_since(now) <= delivery
+}
+
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_arrives_after() {
+        let ms = Duration::from_millis;
+        let now = Instant::now();
+        // Half of the RTT plus the margin is 150 ms.
+        let rtt = Some(ms(100));
+        assert!(!arrives_after(now + ms(151), rtt, now));
+        assert!(arrives_after(now + ms(150), rtt, now));
+        assert!(arrives_after(now, rtt, now + ms(1)));
+        assert!(!arrives_after(now + ms(101), None, now));
+        assert!(arrives_after(now + ms(100), None, now));
+    }
 }

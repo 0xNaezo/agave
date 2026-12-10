@@ -81,13 +81,14 @@ use {
     },
     futures::StreamExt,
     solana_clock::Slot,
-    std::{net::SocketAddr, sync::Arc},
+    std::{net::SocketAddr, sync::Arc, time::Instant},
     thiserror::Error,
     tokio::join,
     tokio_util::sync::CancellationToken,
 };
 
 pub mod leader_tpu_cache_service;
+pub(crate) mod leader_window;
 pub mod recent_leader_slots;
 pub mod slot_event;
 pub mod slot_receiver;
@@ -182,6 +183,10 @@ impl LeaderUpdater for NodeAddressProvider {
     fn next_leaders(&mut self, lookahead_leaders: usize, leaders: &mut Vec<SocketAddr>) {
         self.leaders_receiver
             .next_leaders(lookahead_leaders, leaders);
+    }
+
+    fn leader_window_end(&self) -> Option<Instant> {
+        self.slot_receiver.leader_window_end()
     }
 }
 

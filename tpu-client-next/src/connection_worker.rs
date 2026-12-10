@@ -16,7 +16,10 @@ use {
     solana_tls_utils::socket_addr_to_quic_server_name,
     std::{
         net::SocketAddr,
-        sync::{Arc, atomic::Ordering},
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
     },
     tokio::{
         sync::mpsc,
@@ -80,6 +83,8 @@ pub(crate) struct ConnectionWorker {
     last_congestion_events: u64,
     max_reconnect_attempts: usize,
     send_transaction_stats: Arc<SendTransactionStats>,
+    /// RTT of the active connection in microseconds, 0 if unknown.
+    rtt_us: Arc<AtomicU64>,
     handshake_timeout: Duration,
     cancel: CancellationToken,
 }
@@ -90,14 +95,16 @@ impl ConnectionWorker {
     /// [`ConnectionWorker`] maintains a connection to a `peer` and processes
     /// transactions from `transaction_receiver`. The `max_reconnect_attempts`
     /// parameter controls how many times the worker will attempt to reconnect
-    /// in case of connection failure. The `cancel` token can be used to stop
-    /// the worker.
+    /// in case of connection failure. The worker publishes the RTT of its
+    /// connection to `rtt_us`. The `cancel` token can be used to stop the
+    /// worker.
     pub fn new(
         endpoint: Endpoint,
         peer: SocketAddr,
         transaction_receiver: mpsc::Receiver<WireTransaction>,
         max_reconnect_attempts: usize,
         send_transaction_stats: Arc<SendTransactionStats>,
+        rtt_us: Arc<AtomicU64>,
         handshake_timeout: Duration,
         cancel: CancellationToken,
     ) -> Self {
@@ -109,6 +116,7 @@ impl ConnectionWorker {
             last_congestion_events: 0,
             max_reconnect_attempts,
             send_transaction_stats,
+            rtt_us,
             handshake_timeout,
             cancel,
         }
@@ -189,6 +197,7 @@ impl ConnectionWorker {
     /// the type of closure, records statistics, and determines whether to
     /// attempt reconnection based on the error type.
     fn handle_connection_closed(&mut self, close_reason: ConnectionError) {
+        self.publish_rtt(None);
         match &close_reason {
             ConnectionError::ConnectionClosed(close) => {
                 debug!(
@@ -258,11 +267,13 @@ impl ConnectionWorker {
                 self.peer
             );
             record_error(error, &self.send_transaction_stats);
+            self.publish_rtt(None);
             self.connection = ConnectionState::Retry(1);
             // Exit early since connection is likely broken
             return;
         } else {
-            let events = connection.stats().path.congestion_events;
+            let path = connection.stats().path;
+            let events = path.congestion_events;
             self.send_transaction_stats
                 .transport_congestion_events
                 .fetch_add(
@@ -270,6 +281,7 @@ impl ConnectionWorker {
                     Ordering::Relaxed,
                 );
             self.last_congestion_events = events;
+            self.publish_rtt(Some(path.rtt));
 
             self.send_transaction_stats
                 .successfully_sent
@@ -305,6 +317,7 @@ impl ConnectionWorker {
                 match res {
                     Ok(Ok(connection)) => {
                         self.last_congestion_events = 0;
+                        self.publish_rtt(Some(connection.rtt()));
                         self.connection = ConnectionState::Active(connection);
                     }
                     Ok(Err(err)) => {
@@ -353,6 +366,12 @@ impl ConnectionWorker {
                 }
             }
         }
+    }
+
+    fn publish_rtt(&self, rtt: Option<Duration>) {
+        // 0 means unknown, so a measured RTT is at least 1 us.
+        let rtt_us = rtt.map_or(0, |rtt| rtt.as_micros().max(1) as u64);
+        self.rtt_us.store(rtt_us, Ordering::Relaxed);
     }
 
     /// Attempts to reconnect to the peer after a connection failure.
