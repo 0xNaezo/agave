@@ -6,6 +6,7 @@ use {
     crate::{
         SendTransactionStats, WireTransaction,
         connection_worker::DEFAULT_MAX_CONNECTION_HANDSHAKE_TIMEOUT,
+        experiment,
         logging::debug,
         quic_networking::{
             QuicClientCertificate, QuicError, create_client_config, create_client_endpoint,
@@ -26,11 +27,6 @@ use {
     tokio::sync::{mpsc, watch},
     tokio_util::sync::CancellationToken,
 };
-
-/// Time reserved for a transaction to reach the current leader before its window ends, on top of
-/// half of the connection RTT. It covers the slot update latency and the error of the window end
-/// estimate.
-const SEND_MARGIN: Duration = Duration::from_millis(100);
 
 /// The [`ConnectionWorkersScheduler`] sends transactions from the provided
 /// receiver channel to upcoming leaders. It obtains information about future
@@ -294,13 +290,9 @@ impl ConnectionWorkersScheduler {
 
             // Send to the following leaders instead if the transaction would reach the current
             // leader after its window ends.
-            let skip_current_leader = next_leaders.len() > 1
-                && leader_updater
-                    .leader_window_end()
-                    .is_some_and(|window_end| {
-                        arrives_after(window_end, workers.rtt(&next_leaders[0]), Instant::now())
-                    });
-            let candidates = if skip_current_leader {
+            let skip =
+                skip_current_leader(leader_updater.leader_window_end(), &workers, &next_leaders);
+            let candidates = if skip {
                 &next_leaders[1..]
             } else {
                 &next_leaders[..]
@@ -437,12 +429,27 @@ fn select_unique_leaders(
     selected_leaders.extend(leaders.iter().take(max_leaders).copied().unique());
 }
 
+/// Returns whether to send to the following leaders instead of `next_leaders[0]`, because a
+/// transaction sent now would reach it after `window_end`. For custom scheduler loops, such as the
+/// one in rate-latency-tool.
+pub fn skip_current_leader(
+    window_end: Option<Instant>,
+    workers: &WorkersCache,
+    next_leaders: &[SocketAddr],
+) -> bool {
+    next_leaders.len() > 1
+        && window_end.is_some_and(|window_end| {
+            arrives_after(window_end, workers.rtt(&next_leaders[0]), Instant::now())
+        })
+}
+
 /// Returns whether a transaction sent `now` is expected to reach the leader after `window_end`.
+/// Half of the RTT plus [`experiment::send_margin`] is reserved for delivery.
 fn arrives_after(window_end: Instant, rtt: Option<Duration>, now: Instant) -> bool {
     let delivery = rtt
         .unwrap_or_default()
         .div_f64(2.0)
-        .saturating_add(SEND_MARGIN);
+        .saturating_add(experiment::send_margin());
     window_end.saturating_duration_since(now) <= delivery
 }
 
@@ -455,7 +462,7 @@ mod tests {
     fn test_arrives_after() {
         let ms = Duration::from_millis;
         let now = Instant::now();
-        // Half of the RTT plus the margin is 150 ms.
+        // Half of the RTT plus the default margin is 150 ms.
         let rtt = Some(ms(100));
         assert!(!arrives_after(now + ms(151), rtt, now));
         assert!(arrives_after(now + ms(150), rtt, now));

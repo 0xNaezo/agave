@@ -14,6 +14,7 @@
 pub mod client_builder;
 pub(crate) mod connection_worker;
 pub mod connection_workers_scheduler;
+pub mod experiment;
 pub mod send_transaction_stats;
 pub mod workers_cache;
 
